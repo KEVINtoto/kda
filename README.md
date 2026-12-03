@@ -1,6 +1,6 @@
 # Kernel Design Agents
 
-Kernel Design Agents (KDA) is an agent-centric workflow for using coding agents to research, implement, verify, and iterate on performance-sensitive CUDA kernel tasks.
+Kernel Design Agents (KDA) is an agent-centric workflow for using coding agents to research, implement, verify, and iterate on performance-sensitive GPU kernel tasks.
 
 This repository documents an early research prototype and remains under active development. Community feedback and contributions are welcome. If you are interested in HAN Lab Mafia's solutions ranking #1–3 on tracks at the MLSys Kernel Contest, see [mit-han-lab/mlsys2026-flashinfer-contest](https://github.com/mit-han-lab/mlsys2026-flashinfer-contest) for performance evaluation and reproduction.
 
@@ -11,6 +11,8 @@ This repository documents an early research prototype and remains under active d
 | `docs/agent-flow.md` | Minimal end-to-end KDA workflow. |
 | `prompts/README.md` | How to use prompt templates. |
 | `prompts/basic-flow.md` | Generic starter prompt for a new task. |
+| `skills/metal-llm-kernel/` | LLM inference kernel development on Apple M4 and macOS 27. |
+| `skills/metal-gpu-debug/` | Metal command-line validation, GPU capture, and performance diagnosis. |
 | `CLAUDE.md` | Repository-facing agent instructions. |
 | `CONTRIBUTING.md` | Contribution process and DCO sign-off requirements. |
 | `THIRD_PARTY_NOTICES.md` | Third-party component and license disclosures. |
@@ -33,11 +35,15 @@ cd kernel-design-agents
 mkdir -p ~/.claude/skills
 ln -s "$(pwd)/skills/ncu-report-skill" ~/.claude/skills/ncu-report-skill
 ln -s "$(pwd)/skills/KernelWiki" ~/.claude/skills/KernelWiki
+ln -s "$(pwd)/skills/metal-llm-kernel" ~/.claude/skills/metal-llm-kernel
+ln -s "$(pwd)/skills/metal-gpu-debug" ~/.claude/skills/metal-gpu-debug
 
 # or clone the independently licensed ncu skill directly
 mkdir -p ~/.claude/skills && cd ~/.claude/skills
 git clone https://github.com/mit-han-lab/ncu-report-skill.git
 ```
+
+For Apple GPU work, use [metal-llm-kernel](skills/metal-llm-kernel/SKILL.md) for implementation and [metal-gpu-debug](skills/metal-gpu-debug/SKILL.md) for validation, capture, and profiling. In Codex, link both directories into `.agents/skills/` in the task workspace or `~/.agents/skills/` for user-wide access.
 
 Use KernelWiki from this repository's pinned submodule. A direct upstream
 checkout may contain artifact snapshots governed by additional terms that are
