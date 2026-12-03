@@ -10,6 +10,10 @@ Verbatim copies of the upstream license files referenced below are provided in
 
 ## Included Git Submodules
 
+KDA applies architecture support patches from [`skills/patches/`](skills/patches/)
+to the pinned submodule revisions below. The patches include context from
+MIT-licensed skill files. The license notices for those files still apply.
+
 ### KernelWiki
 
 - Path: `skills/KernelWiki`

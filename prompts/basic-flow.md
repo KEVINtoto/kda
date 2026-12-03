@@ -6,6 +6,7 @@ You are working in a task implementation workspace. Your job is to produce the b
 
 - Task name: `<fill in>`
 - Objective: `<fill in the user-facing goal>`
+- Target GPU and CUDA target: `<GPU model, compute capability, and native SM target for this code path>`
 - Correctness requirements: `<fill in required behavior, tolerances, or invariants>`
 - Performance or quality target: `<fill in measurable target if any>`
 - Allowed implementation approaches: `<fill in languages, libraries, APIs, or constraints>`

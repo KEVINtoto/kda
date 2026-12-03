@@ -28,20 +28,23 @@ Install the agent workflow dependencies before starting the agent session:
 ```bash
 git clone --recurse-submodules https://github.com/mit-han-lab/kernel-design-agents.git
 cd kernel-design-agents
+sh scripts/prepare-skills.sh
 
 # link skills
 mkdir -p ~/.claude/skills
 ln -s "$(pwd)/skills/ncu-report-skill" ~/.claude/skills/ncu-report-skill
 ln -s "$(pwd)/skills/KernelWiki" ~/.claude/skills/KernelWiki
-
-# or clone the independently licensed ncu skill directly
-mkdir -p ~/.claude/skills && cd ~/.claude/skills
-git clone https://github.com/mit-han-lab/ncu-report-skill.git
 ```
 
-Use KernelWiki from this repository's pinned submodule. A direct upstream
-checkout may contain artifact snapshots governed by additional terms that are
-omitted from this distribution.
+The [setup script](scripts/prepare-skills.sh) applies the tracked skill
+patches to the pinned submodules and can be run again after a checkout.
+The installed skills cover Ada (SM89), Hopper (SM90 and SM90a), and
+data-center Blackwell (SM100). The profiling skill at
+`skills/ncu-report-skill/SKILL.md` lists build targets and metric references.
+Use `skills/KernelWiki/SKILL.md` to look up techniques for the target GPU.
+
+Use the pinned KernelWiki distribution for the artifact inventory described
+in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Submodules
 

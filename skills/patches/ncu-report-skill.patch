@@ -1,0 +1,1380 @@
+diff --git a/README.md b/README.md
+index 3fd1fdc3d6507dcfe0f4fbf9d449f7af5564db5d..9d040d90a093304c13e13d7406633483cc0a289f 100644
+--- a/README.md
++++ b/README.md
+@@ -1,7 +1,7 @@
+ # ncu-report-skill
+
+-A Claude Code skill for profiling CUDA kernels with Nsight Compute on NVIDIA B200 (sm_100). Covers the full workflow: build a standalone harness, run `ncu`, parse reports with the Python API, walk through six analysis dimensions, match patterns to a diagnosis playbook, and write an evidence-backed optimization report.
++A Claude Code skill for profiling CUDA kernels with Nsight Compute on Ada (SM89), Hopper (SM90), and data-center Blackwell (SM100). Build a standalone harness, collect and compare reports, and use the diagnosis playbook to plan optimizations.
+
+-The skill is self-contained: reference docs, reusable helper scripts (harness template, safetensors loader, report-analysis Python), and a companion Blackwell programming reference all ship in this repo.
++The skill includes a CUDA harness template, a safetensors loader, report-analysis scripts, and programming guides for each architecture.
+
+ ---
+@@ -19,5 +19,5 @@ The skill is self-contained: reference docs, reusable helper scripts (harness te
+ │   ├── extract_stall_hotspots.py     ← per-line stall aggregation (source-level reports)
+ │   ├── plot_timeline.py              ← ASCII PM-sampling timeline plots (reveals tail effects)
+-│   ├── ncu_utils.py                  ← shared Python helpers, B200-compatible key metric list
++│   ├── ncu_utils.py                  ← shared report helpers and metrics by architecture
+ │   └── README.md
+ ├── reference/                        ← detailed reference docs
+@@ -30,6 +30,8 @@ The skill is self-contained: reference docs, reusable helper scripts (harness te
+ │   ├── 06-diagnosis-playbook.md      ← pattern → cause → fix
+ │   ├── 07-report-template.md         ← final report structure
+-│   ├── 08-b200-metric-names.md       ← sm_100 metric name reference
++│   ├── 08-metric-names.md            ← index of metric references by architecture
+ │   └── 09-common-issues.md           ← permissions, PM sampling, JIT toolchains, etc.
++├── ada-cuda-programming.md
++├── hopper-cuda-programming.md
+ └── blackwell-cuda-programming.md     ← companion reference: Blackwell programming principles
+ ```
+@@ -140,5 +142,7 @@ The C++ harness template + safetensors loader live under `helpers/`; copy them i
+ - An NVIDIA GPU with permission to access performance counters (see `reference/09-common-issues.md` if `ncu` reports `ERR_NVGPUCTRPERM`)
+
+-The skill is optimized for B200 / sm_100 metric names, but the workflow and helpers work on any CUDA GPU Nsight Compute supports. Metric names may differ on older GPUs (A100, H100) — see `reference/08-b200-metric-names.md` for guidance.
++See the [harness guide](reference/02-harness-guide.md) for build targets
++and the [metric index](reference/08-metric-names.md) for chip names and
++collector options. Existing reports can be analyzed without the source GPU.
+
+ ---
+diff --git a/SKILL.md b/SKILL.md
+index 437977abcf951c7b41e091842f0ffbeb97a2bff1..6338c5f9a97ce6b6cab40afcfc9ea6742e727d22 100644
+--- a/SKILL.md
++++ b/SKILL.md
+@@ -1,12 +1,18 @@
+ ---
+ name: ncu-report-skill
+-description: Profile CUDA kernels with Nsight Compute on B200 / sm_100. Use when the user asks to profile a kernel, analyze its performance, diagnose bottlenecks, read an ncu report, or write an optimization plan — including variants in Chinese ("profile 一下", "为什么慢", "ncu 报告").
++description: Profile CUDA kernels with Nsight Compute on Ada (SM89, L40S, L4, RTX 4090), Hopper (SM90/SM90a, H100, H200), or Blackwell (SM100, B200). Use to diagnose kernel performance, read an ncu report, or plan optimizations, including requests like "profile 一下", "为什么慢", and "ncu 报告".
+ ---
+
+-# Skill: CUDA Kernel Profiling (B200 / Nsight Compute)
++# Skill: CUDA Kernel Profiling with Nsight Compute
+
+ **When to use:** user asks to profile a CUDA kernel, analyze its performance, find its bottlenecks, or write an optimization plan based on Nsight Compute data. Triggers include: "profile X", "为什么这个 kernel 慢", "ncu report 说...", "下一步怎么优化", "帮我看一下这份 ncu 报告".
+
+-**Target hardware (this repo):** NVIDIA B200 (sm_100, CC 10.0, 148 SMs, 192 GB HBM3e). Most advice below is generic; B200-specific notes are explicitly marked.
++| GPU architecture | Native CUDA target | Metric reference | Programming guide |
++|---|---|---|---|
++| Ada, CC 8.9 | `sm_89` | [SM89](reference/08-sm89-metric-names.md) | [Ada](ada-cuda-programming.md) |
++| Hopper, CC 9.0 | `sm_90`, or `sm_90a` for `wgmma` and `setmaxnreg` | [SM90](reference/08-sm90-metric-names.md) | [Hopper](hopper-cuda-programming.md) |
++| Data-center Blackwell, CC 10.0 | `sm_100`, or `sm_100a` for `tcgen05` | [SM100](reference/08-sm100-metric-names.md) | [Blackwell](blackwell-cuda-programming.md) |
++
++For other GPUs, check their compute capability and query the installed Nsight Compute version for available metrics.
+
+ ---
+@@ -22,11 +28,11 @@ Most under-performing CUDA kernels are under-performing for exactly one reason t
+ ## Quickstart (what to do when someone says "profile this kernel")
+
+-0. **Create a new run directory first** under `profile/<run_name>/` at the repo root — **one directory per run**, never reuse an existing one. Each run contains its own `harness/`, `reports/`, `analysis/`, and `REPORT.md`. This rule is mandatory in this repo. See [`reference/00-directory-layout.md`](reference/00-directory-layout.md).
++0. **Identify the target GPU.** Run `nvidia-smi --query-gpu=index,name,compute_cap --format=csv` before building a harness. Use the compute capability of the device that will run the kernel. For an existing report, read the device attributes from the report. Use the target's metric and programming references above.
+
+-1. **Decide what you're profiling.** What inputs? Which dispatch path? What question do you want answered? If the kernel takes variable-sized inputs (variable seq lengths, variable batch sizes), you must pick specific representative shapes from the user's workload — don't profile with arbitrary inputs.
++1. **Create a new run directory and choose representative inputs.** Use a separate `profile/<run_name>/` for each run. Pin the input shapes, dispatch path, GPU, and question to answer. See [`reference/00-directory-layout.md`](reference/00-directory-layout.md).
+
+ 2. **Build a standalone harness** unless the user is profiling through their existing binary. Harnesses compile in seconds, run the kernel in isolation, and let you use `-lineinfo` cleanly so ncu can map SASS back to source. Compile into `profile/<run_name>/harness/`. See [`reference/02-harness-guide.md`](reference/02-harness-guide.md) and the template in [`helpers/harness_template.cu`](helpers/harness_template.cu).
+
+-3. **Run two profiles**: `--set full` (with `PmSampling` sections) for the overview, and `--set source --section SourceCounters` for per-line stall attribution. Write outputs to `profile/<run_name>/reports/`. See [`reference/03-collection.md`](reference/03-collection.md).
++3. **Run two profiles.** Use `--set full` for the overview and `--set source --section SourceCounters` for per-line stall attribution. Add PM sampling sections if the selected GPU and Nsight Compute version support them. Write outputs to `profile/<run_name>/reports/`. See [`reference/03-collection.md`](reference/03-collection.md).
+
+ 4. **Parse with `ncu_report`** Python module — not by eye-balling the CLI. Write analysis outputs to `profile/<run_name>/analysis/`. Use the helpers in [`helpers/`](helpers/). See [`reference/04-python-api.md`](reference/04-python-api.md).
+@@ -52,7 +58,7 @@ Most under-performing CUDA kernels are under-performing for exactly one reason t
+ | [`reference/04-python-api.md`](reference/04-python-api.md) | `ncu_report` Python API patterns with copy-pasteable code |
+ | [`reference/05-analysis-dimensions.md`](reference/05-analysis-dimensions.md) | Six analysis dimensions: occupancy, balance, stalls, tensor core, timeline, memory |
+-| [`reference/06-diagnosis-playbook.md`](reference/06-diagnosis-playbook.md) | Pattern → diagnosis → fix. Merges Blackwell programming principles with NCU signals |
++| [`reference/06-diagnosis-playbook.md`](reference/06-diagnosis-playbook.md) | Match NCU signals to fixes that fit the target GPU |
+ | [`reference/07-report-template.md`](reference/07-report-template.md) | How to structure the final report |
+-| [`reference/08-b200-metric-names.md`](reference/08-b200-metric-names.md) | sm_100 metric names vs older GPUs — many common names are different |
++| [`reference/08-metric-names.md`](reference/08-metric-names.md) | Metric references by compute capability and how to check availability |
+ | [`reference/09-common-issues.md`](reference/09-common-issues.md) | Permissions, PM sampling gaps, TVM-FFI / PyTorch gotchas |
+
+@@ -73,9 +79,9 @@ Most under-performing CUDA kernels are under-performing for exactly one reason t
+ ## Critical lessons (don't skip)
+
+-1. **The stock `ncu_profile_skill.md` metric names don't all work on B200.** Names like `smsp__inst_executed_op_global_ld.sum`, `dram__bytes.sum`, `l1tex__average_t_sectors_per_request*.ratio` return `None` on sm_100. Use the sm_100 names in [`reference/08-b200-metric-names.md`](reference/08-b200-metric-names.md) or enumerate via `action.metric_names()`.
++1. **Use metric names for the report's GPU.** The [metric index](reference/08-metric-names.md) links to each architecture's names. Use `action.metric_names()` to check which metrics were collected in a specific report.
+
+ 2. **Always compile with `-lineinfo`.** Without it, ncu's source view is blank and you cannot do per-line stall analysis. If you can't add `-lineinfo` to the build system (TVM-FFI, PyTorch inline, JIT), **build a standalone harness** — that's the whole point.
+
+-3. **PM sampling is the only way to see tail effects.** Static metrics average over the whole kernel; only the time-series (either `pmsampling:` metrics or the ASCII plotter in `helpers/`) shows the shape of utilization over time.
++3. **Use PM sampling to see the shape of a tail.** Verify that the report contains sample instances before plotting. When PM sampling is unavailable, use launch waves and per-SM active-cycle statistics to look for imbalance.
+
+ 4. **Load-imbalance on variable-length inputs is often the #1 bottleneck.** If the user's workload has sequences of varying length, per-SM active-cycle variance will often dwarf every other effect. Always check the input distribution.
+@@ -83,9 +89,3 @@ Most under-performing CUDA kernels are under-performing for exactly one reason t
+ 5. **NCU's rule engine (`--page details`) already does half the work.** Each rule comes with `Est. Speedup: X%`. Read them first — they often point straight at the answer.
+
+-6. **Don't delegate understanding.** Run the profiles yourself, open the reports, cite specific metric values. Never write "the profile shows it's memory-bound" — instead, name the two or three metric values that back your conclusion (e.g., "`dram__bytes_read.sum.pct_of_peak_sustained_elapsed` well under 10%, and `long_scoreboard` stalls dominate the pcsamp histogram, so the kernel is **latency-bound on L1**, not DRAM-bandwidth-bound"). Fill in the actual numbers from your report. Specificity is the deliverable.
+-
+----
+-
+-## Related skills
+-
+-- [`blackwell-cuda-programming.md`](blackwell-cuda-programming.md) — Blackwell-specific programming principles and checklists, preserved as a companion reference. Use it when proposing *new* kernel designs; use this skill when diagnosing *existing* kernels.
++6. **Cite the report's metrics.** Give the values that support each diagnosis. Identify the instructions responsible for the dominant stall reasons using the source report.
+diff --git a/ada-cuda-programming.md b/ada-cuda-programming.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..b705b188fd7c4ca8ffddd0c64d6a9660bdd8e181
+--- /dev/null
++++ b/ada-cuda-programming.md
+@@ -0,0 +1,36 @@
++# CUDA Kernel Programming on Ada (SM89)
++
++Use native `sm_89` code for CC 8.9 GPUs such as the RTX 4090, L40S, and L4.
++Examples of SM counts are 128, 142, and 58 respectively. Use the count from
++the profiled device for launch and wave calculations.
++
++## Resource limits and staging
++
++- An SM supports up to 48 resident warps (1,536 threads), 24 resident CTAs,
++  and 65,536 32-bit registers. Register and shared memory allocation can
++  reduce residency further.
++- An SM has 100 KiB of shared memory, with up to 99 KiB per CTA. Request large
++  dynamic allocations explicitly using `cudaFuncSetAttribute` with
++  `cudaFuncAttributeMaxDynamicSharedMemorySize`.
++- Stage global data with `cp.async`, then synchronize before consuming the
++  tile. Tune double or triple buffering against shared memory use and
++  measured occupancy. Start with a small tile if stages leave too few CTAs
++  resident to hide latency.
++- Feed the tensor cores with warp-level `ldmatrix` and `mma.sync`. Ada
++  supports FP8 E4M3 and E5M2 MMA on compatible shapes. Use the native target
++  and check the toolkit's supported PTX forms. CUTLASS warp MMA and
++  multistage kernels provide starting points for compatible dtypes.
++- Budget registers for MMA accumulators. Use independent CTAs or a
++  software work queue to balance tiles. Ada's CTA-local shared memory and
++  warp-level staging determine the layout and synchronization strategy.
++
++## Profile the device's memory path
++
++Ada GPUs use GDDR. Compare achieved throughput with the bandwidth of the
++actual SKU. Check L2 hit rate and global-memory reuse before concluding
++that lower DRAM traffic indicates low total bandwidth. Use the device's
++peak compute rate for the kernel's dtype when building a roofline.
++
++See the [SM89 metric reference](reference/08-sm89-metric-names.md) for
++compute-pipe counters and the [Ada Tuning Guide](https://docs.nvidia.com/cuda/ada-tuning-guide/index.html)
++for limits and supported features.
+diff --git a/helpers/README.md b/helpers/README.md
+index 44e3cc9b2490613f0f4c024f8540b2c84a0714a7..8c6853b2821500c5042ae6011ef398323fd8f055 100644
+--- a/helpers/README.md
++++ b/helpers/README.md
+@@ -17,5 +17,6 @@ cp /path/to/skills/kernel-profiling/helpers/harness_template.cu my_kernel_harnes
+ cp /path/to/skills/kernel-profiling/helpers/safetensors_loader.h .
+ # edit my_kernel_harness.cu to include your kernel + fill in main()
+-nvcc -O2 -std=c++17 -lineinfo -gencode=arch=compute_100,code=sm_100 \
++SM=89  # Use the target from the harness guide.
++nvcc -O2 -std=c++17 -lineinfo "-gencode=arch=compute_${SM},code=sm_${SM}" \
+      my_kernel_harness.cu -o my_kernel_harness
+ ```
+@@ -25,5 +26,5 @@ nvcc -O2 -std=c++17 -lineinfo -gencode=arch=compute_100,code=sm_100 \
+ | File | Purpose |
+ |---|---|
+-| `ncu_utils.py` | Shared helpers: `load_report`, `safe`, `per_pc_values`, `B200_KEY_METRICS`, `rule_speedups`, ... |
++| `ncu_utils.py` | Shared helpers: `load_report`, `safe`, `key_metrics`, `per_pc_values`, `rule_speedups`, ... |
+ | `analyze_reports.py` | Extract key metrics + side-by-side comparison from one or more `.ncu-rep`s |
+ | `extract_stall_hotspots.py` | Aggregate per-PC stall samples → per-source-line rankings (requires source-level report) |
+diff --git a/helpers/analyze_reports.py b/helpers/analyze_reports.py
+index 4532cb409867e2c26987282b58c1d4e8806daf82..acbae2966bbf390eba4c65d671366ce7cdd39110 100644
+--- a/helpers/analyze_reports.py
++++ b/helpers/analyze_reports.py
+@@ -4,5 +4,5 @@
+ Produces in `<run_dir>/analysis/`:
+     metrics_all_<tag>.json    — every metric, archival
+-    metrics_key_<tag>.txt/json — curated B200-compatible key metrics
++    metrics_key_<tag>.txt/json — curated metrics for the report's GPU
+     compare_<tag1>_vs_<tag2>.txt (when >= 2 reports given) — side-by-side
+
+@@ -28,10 +28,13 @@ HERE = Path(__file__).resolve().parent
+ sys.path.insert(0, str(HERE))
+ from ncu_utils import (  # noqa: E402
+-    B200_KEY_METRICS, dump_all_metrics, load_action, safe,
++    KEY_METRIC_ALIASES, dump_all_metrics, key_metrics, load_report, metric_or_none,
++    report_sm,
+ )
+
+
+ def collect(report_path: Path, tag: str, analysis_dir: Path) -> dict:
+-    action = load_action(report_path)
++    report, action = load_report(report_path)
++    sm = report_sm(action)
++    architecture = f"sm_{sm}" if sm is not None else "unknown"
+     print(f"[{tag}] {report_path.name}: {len(action.metric_names())} metrics, kernel {action.name()}")
+
+@@ -41,6 +44,10 @@ def collect(report_path: Path, tag: str, analysis_dir: Path) -> dict:
+
+     # Curated key metrics
+-    key = {m: safe(action, m) for m in B200_KEY_METRICS}
++    key = {
++        name: metric_or_none(action, *KEY_METRIC_ALIASES.get(name, ()), name)
++        for name in key_metrics(action, sm)
++    }
+     key["__kernel_name__"] = action.name()
++    key["__architecture__"] = architecture
+
+     (analysis_dir / f"metrics_key_{tag}.json").write_text(
+@@ -48,5 +55,5 @@ def collect(report_path: Path, tag: str, analysis_dir: Path) -> dict:
+     )
+     with open(analysis_dir / f"metrics_key_{tag}.txt", "w") as f:
+-        f.write(f"===== {tag} =====\nKernel: {action.name()}\n\n")
++        f.write(f"===== {tag} =====\nKernel: {action.name()}\nGPU architecture: {architecture}\n\n")
+         for m, v in key.items():
+             if m.startswith("__"):
+@@ -61,4 +68,10 @@ def compare(collected: dict, analysis_dir: Path):
+     if len(tags) < 2:
+         return
++    metric_names = dict.fromkeys(
++        name
++        for report in collected.values()
++        for name in report
++        if not name.startswith("__")
++    )
+     out_path = analysis_dir / f"compare_{'_vs_'.join(tags)}.txt"
+     with open(out_path, "w") as f:
+@@ -68,5 +81,5 @@ def compare(collected: dict, analysis_dir: Path):
+             f.write(f"{t:>{col_w}}")
+         f.write("\n" + "-" * (95 + col_w * len(tags)) + "\n")
+-        for m in B200_KEY_METRICS:
++        for m in metric_names:
+             f.write(f"{m:<95}")
+             for t in tags:
+diff --git a/helpers/harness_template.cu b/helpers/harness_template.cu
+index 7952a89dc89bc45d4287a76ba26a0ff6442ed7d3..4d291b7bce5b85433514b53f846cfebc2dc43183 100644
+--- a/helpers/harness_template.cu
++++ b/helpers/harness_template.cu
+@@ -6,7 +6,9 @@
+ // and customize the sections marked with TODO(you).
+ //
+-// Compile with:
++// Compile with the target selected in ../reference/02-harness-guide.md.
++// Example for Ada (use 90 or 90a for Hopper, 100 or 100a for B200):
++//     SM=89
+ //     nvcc -O2 -std=c++17 -lineinfo \
+-//          -gencode=arch=compute_100,code=sm_100 \
++//          "-gencode=arch=compute_${SM},code=sm_${SM}" \
+ //          my_kernel_harness.cu -o my_kernel_harness
+ //
+diff --git a/helpers/ncu_utils.py b/helpers/ncu_utils.py
+index 65939af7406c82837d57cf8a9079bc813fcc24aa..5b1747ed449fa272e4f480fd9b76a2acdb31e496 100644
+--- a/helpers/ncu_utils.py
++++ b/helpers/ncu_utils.py
+@@ -205,11 +205,7 @@ def pc_to_source_line(action, pc):
+ # --- Curated metric sets -----------------------------------------------------
+ #
+-# These metric names are known to exist and return meaningful values on
+-# B200 / sm_100 with Nsight Compute 2026.x. For a fuller list and rationale
+-# see ../reference/08-b200-metric-names.md. Other GPU generations (A100, H100,
+-# consumer cards) and future ncu releases may need alternate names — always
+-# verify with action.metric_names() if a metric returns None.
++# See ../reference/08-metric-names.md for chip and section availability.
+
+-B200_KEY_METRICS = [
++KEY_METRICS_COMMON = [
+     # Launch geometry
+     "launch__grid_size",
+@@ -262,5 +258,4 @@ B200_KEY_METRICS = [
+     "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active",
+     "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed",
+-    "sm__ops_path_tensor_op_hmma_src_bf16_dst_fp32_sparsity_off.avg",
+     # DRAM
+     "dram__bytes_read.sum",
+@@ -328,4 +323,77 @@ B200_KEY_METRICS = [
+
+
++KEY_METRICS_BY_SM = {
++    89: [
++        "sm__inst_executed_pipe_fmaheavy.avg.pct_of_peak_sustained_active",
++        "sm__inst_executed_pipe_fmalite.avg.pct_of_peak_sustained_active",
++        "sm__pipe_tensor_op_hmma_cycles_active.avg.pct_of_peak_sustained_elapsed",
++        "sm__pipe_tensor_op_imma_cycles_active.avg.pct_of_peak_sustained_elapsed",
++    ],
++    90: [
++        "sm__pipe_tensor_op_hmma_cycles_active.avg.pct_of_peak_sustained_elapsed",
++        "sm__pipe_tensor_op_hmma_type_hmma_hgmma_qgmma_cycles_active.avg.pct_of_peak_sustained_elapsed",
++        "sm__pipe_tensor_op_dmma_cycles_active.avg.pct_of_peak_sustained_elapsed",
++        "sm__ops_path_tensor_op_hmma_src_bf16_dst_fp32_sparsity_off.avg",
++    ],
++    100: [
++        "sm__pipe_tensor_subpipe_hmma_cycles_active.avg.pct_of_peak_sustained_elapsed",
++        "sm__pipe_tensor_subpipe_imma_cycles_active.avg.pct_of_peak_sustained_elapsed",
++        "sm__pipe_tensor_subpipe_dmma_cycles_active.avg.pct_of_peak_sustained_elapsed",
++        "sm__ops_path_tensor_op_hmma_src_bf16_dst_fp32_sparsity_off.avg",
++    ],
++}
++
++# Nsight Compute 2026.1 selects the v2 tensor counters on Ada when available.
++# Keep stable summary keys for comparisons and archive the original names.
++KEY_METRIC_ALIASES = {
++    "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active": (
++        "sm__pipe_tensor_cycles_active_v2.avg.pct_of_peak_sustained_active",
++    ),
++    "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed": (
++        "sm__pipe_tensor_cycles_active_v2.avg.pct_of_peak_sustained_elapsed",
++    ),
++    "sm__pipe_tensor_op_hmma_cycles_active.avg.pct_of_peak_sustained_elapsed": (
++        "sm__pipe_tensor_op_hmma_cycles_active_v2.avg.pct_of_peak_sustained_elapsed",
++    ),
++    "sm__pipe_tensor_op_imma_cycles_active.avg.pct_of_peak_sustained_elapsed": (
++        "sm__pipe_tensor_op_imma_cycles_active_v2.avg.pct_of_peak_sustained_elapsed",
++    ),
++}
++
++# Retain the documented helper for existing analysis scripts.
++B200_KEY_METRICS = KEY_METRICS_COMMON + KEY_METRICS_BY_SM[100]
++
++
++def report_sm(action):
++    """Read compute capability from this action, including imported reports."""
++    try:
++        major = int(safe(action, "device__attribute_compute_capability_major"))
++        minor = int(safe(action, "device__attribute_compute_capability_minor"))
++    except (TypeError, ValueError, OverflowError):
++        return None
++    if major > 0 and 0 <= minor <= 9:
++        return major * 10 + minor
++    return None
++
++
++def key_metrics(action, sm=None):
++    """Select common and architecture-specific metrics for a report action."""
++    if sm is None:
++        sm = report_sm(action)
++    if sm is not None:
++        return KEY_METRICS_COMMON + KEY_METRICS_BY_SM.get(sm, [])
++
++    # Some older reports omit device attributes. Include only the extra
++    # counters actually stored in such reports.
++    present = set(action.metric_names())
++    extra = dict.fromkeys(
++        name
++        for names in KEY_METRICS_BY_SM.values()
++        for name in names
++        if name in present or present.intersection(KEY_METRIC_ALIASES.get(name, ()))
++    )
++    return KEY_METRICS_COMMON + list(extra)
++
++
+ # --- Convenience: NCU rule results --------------------------------------------
+
+diff --git a/hopper-cuda-programming.md b/hopper-cuda-programming.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..baa62e79387ce444a563a4de9f3c86e53a6ea54e
+--- /dev/null
++++ b/hopper-cuda-programming.md
+@@ -0,0 +1,41 @@
++# CUDA Kernel Programming on Hopper (SM90)
++
++H100 and H200 have compute capability 9.0. Compile baseline kernels for
++`sm_90`. Compile code using `wgmma` or `setmaxnreg` for `sm_90a`. H100
++SXM and H200 SXM have 132 SMs, and H100 PCIe has 114. Hopper has up to
++64 resident warps, 65,536 32-bit registers, and 228 KiB of shared memory
++per SM. A CTA can use up to 227 KiB of shared memory with opt-in.
++
++## Tensor cores and registers
++
++- `wgmma.mma_async` is collective across a 128-thread warpgroup. Follow
++  its fence, commit, and wait sequence before accessing accumulators or
++  reusing its operand buffers. Accumulators occupy registers.
++- Consider a TMA producer warpgroup and one or more MMA consumer
++  warpgroups. Use `setmaxnreg` to release producer registers and acquire
++  consumer registers. Budget the total across the CTA, and inspect
++  register spills, occupancy, and pipeline wait stalls.
++- A ping-pong schedule lets consumer warpgroups work on different tiles
++  and overlap MMA with epilogues. A cooperative schedule lets consumers
++  share a tile when the problem and tile shape benefit from it.
++- For software FP8 block scaling, apply each interval's scale to its
++  partial sum. DeepGEMM periodically promotes completed partial sums into
++  CUDA-core FP32 accumulators to limit error. Validate the interval
++  and accumulation scheme against the required numerical tolerance.
++
++## Data movement and scheduling
++
++- Use TMA with `mbarrier` to stage tiles and coordinate producers and
++  consumers. With CTA clusters, multicast tiles that multiple CTAs reuse.
++  Add cluster synchronization for barrier setup and CTA lifetime. Hopper
++  also supports distributed shared memory and Programmatic Dependent Launch.
++- Use software tile scheduling for persistent kernels. Choose CTA tiles
++  and register budgets using the TMA/WGMMA pipeline and profile waves.
++- H100 SXM is rated at 3.35 TB/s HBM3 and H200 SXM at 4.8 TB/s HBM3e.
++  Use the actual GPU SKU and its enabled capacity when interpreting
++  throughput.
++
++See the [SM90 metric reference](reference/08-sm90-metric-names.md) for
++tensor-pipe counters and the [Hopper Tuning Guide](https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html)
++for hardware limits. For WGMMA and multicast operand rules, see the
++[PTX ISA](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html).
+diff --git a/reference/00-directory-layout.md b/reference/00-directory-layout.md
+index 6484113a0f542cf1e8700dc72b26fec4c9535865..cfee28e3a1f64428f0213c964e49f7dc936e1005 100644
+--- a/reference/00-directory-layout.md
++++ b/reference/00-directory-layout.md
+@@ -154,5 +154,6 @@ mkdir -p "$PROFILE_RUN_DIR"/{harness,reports,analysis}
+
+ # build harness
+-nvcc -O2 -std=c++17 -lineinfo -gencode=arch=compute_100,code=sm_100 \
++SM=89  # Choose the GPU target using 02-harness-guide.md.
++nvcc -O2 -std=c++17 -lineinfo "-gencode=arch=compute_${SM},code=sm_${SM}" \
+      harness.cu -o "$PROFILE_RUN_DIR/harness/kernel_harness"
+
+diff --git a/reference/01-workflow.md b/reference/01-workflow.md
+index 4bed3019ab605c5f4e0ff4868a17de3b01e4cea1..638eadd58e549a3c16dfe10c4412d7dc62c2a8c3 100644
+--- a/reference/01-workflow.md
++++ b/reference/01-workflow.md
+@@ -44,5 +44,5 @@ ncu --version   # expect: NVIDIA (R) Nsight Compute Command Line Profiler 2026.1
+
+ # 2. GPU is visible
+-nvidia-smi      # confirm the GPU model and driver version
++nvidia-smi --query-gpu=index,name,compute_cap,driver_version --format=csv
+
+ # 3. CUDA compiler is available
+@@ -53,9 +53,9 @@ find /usr/local/cuda* -name "ncu_report*" -type f 2>/dev/null
+ # Typical: /usr/local/cuda-XX.X/nsight-compute-YYYY.X.0/extras/python/ncu_report.py
+
+-# 5. Permissions. On a clean server, ncu usually works without sudo because
+-#    RestrictProfilingToAdminUsers is 0 by default. If you see ERR_NVGPUCTRPERM,
+-#    see 09-common-issues.md.
++# 5. If the profiling command reports ERR_NVGPUCTRPERM, see 09-common-issues.md.
+ ```
+
++Record the selected device and use its target from the [harness guide](02-harness-guide.md). When analyzing an existing report, read the reported device attributes.
++
+ Put `ncu_report` on `$PYTHONPATH` so scripts work:
+ ```bash
+diff --git a/reference/02-harness-guide.md b/reference/02-harness-guide.md
+index 209b334ece433410fb9beeca38e3670b4d185073..e5475f919442e05c4aa502c8c320a902a7915c80 100644
+--- a/reference/02-harness-guide.md
++++ b/reference/02-harness-guide.md
+@@ -41,12 +41,34 @@ A complete reusable template lives at [`../helpers/harness_template.cu`](../help
+ 5. **Fill in `launch_kernel()`** to do the actual kernel launch with the right arguments.
+
+-Compile with:
++Run `nvidia-smi --query-gpu=index,name,compute_cap --format=csv` and identify the GPU that will launch the kernel. Set `SM` to the native CUDA target for the code path being profiled.
++
++| Target GPU | Code path | `SM` |
++|---|---|---|
++| Ada (CC 8.9) | Warp-level `mma.sync`, including FP8 where supported by the toolchain | `89` |
++| Hopper (CC 9.0) | Baseline Hopper features | `90` |
++| Hopper (CC 9.0) | `wgmma`, `setmaxnreg`, or optimized TMA multicast | `90a` |
++| Data-center Blackwell (CC 10.0) | Baseline Blackwell features | `100` |
++| Data-center Blackwell (CC 10.0) | Architecture-specific instructions such as `tcgen05.mma` | `100a` |
++
++This command builds an Ada harness with line information.
++
++```bash
++SM=89  # Example for Ada.
++nvcc -O2 -std=c++17 -lineinfo \
++     "-gencode=arch=compute_${SM},code=sm_${SM}" \
++     harness.cu -o harness
++```
++
++Use `nvcc --list-gpu-code` to check the toolkit's base targets. Ada FP8 `mma.sync` needs `compute_89` or newer. Hopper reports and `nvidia-smi` identify the GPU as CC 9.0 for both Hopper targets.
++
++The `a` targets are architecture-specific. Give each target its own `-gencode` and guard its instructions in the source. The following command builds both device code paths.
++
+ ```bash
+ nvcc -O2 -std=c++17 -lineinfo \
+-     -gencode=arch=compute_100,code=sm_100 \
++     -gencode=arch=compute_90a,code=sm_90a \
++     -gencode=arch=compute_100a,code=sm_100a \
+      harness.cu -o harness
+ ```
+
+-Replace `compute_100,code=sm_100` with your target SM version (check `nvidia-smi --query-gpu=compute_cap --format=csv`).
+
+ ---
+diff --git a/reference/03-collection.md b/reference/03-collection.md
+index 9b7bc176b85dd068717193d2dbfb7d4663f347a7..8852e259a066ff6d769a388f10b1d8997115144b 100644
+--- a/reference/03-collection.md
++++ b/reference/03-collection.md
+@@ -23,5 +23,5 @@ ncu --section SpeedOfLight -k "regex:YOUR_KERNEL_NAME" -c 1 ./harness [args]
+ ## Recipe 1: Full overview (first pass)
+
+-Collects all standard sections plus PM sampling (time-series data). This is the mandatory first run.
++Collects the standard sections and adds time-series data when PM sampling is available on the target.
+
+ ```bash
+@@ -38,5 +38,5 @@ ncu --set full \
+ |---|---|
+ | `--set full` | Run all built-in sections — SOL, Occupancy, Memory, Compute, Scheduler, Launch, etc. |
+-| `--section PmSampling` | Add performance-monitor time-series data (not included in `full`). Needed to see tail effects. |
++| `--section PmSampling` | Add performance-monitor time-series data. |
+ | `--section PmSampling_WarpStates` | Time-series of warp stall states. |
+ | `-k "regex:..."` | Only profile kernels whose demangled name matches. Reduces replay count. |
+@@ -44,5 +44,8 @@ ncu --set full \
+ | `-o $PROFILE_RUN_DIR/reports/full_<tag>` | Output path — `.ncu-rep` is appended automatically. |
+
+-Replay count: typically 45-50 passes (5-40 seconds of wall time). Slow because each pass reruns the kernel to collect a different metric group.
++Check `ncu --list-sections` for the installed version. If the profiler reports
++that PM sampling is unavailable, collect `--set full` and use aggregate
++metrics and per-SM activity for diagnosis. Replay count varies with the
++selected GPU, metrics, and sections.
+
+ ---
+diff --git a/reference/04-python-api.md b/reference/04-python-api.md
+index 2cbd8a486fd090667cdf5924390d52b15d2acf90..3212495a5017a475c13c09277d8d491b9c99118e 100644
+--- a/reference/04-python-api.md
++++ b/reference/04-python-api.md
+@@ -50,5 +50,5 @@ print(f"Duration:      {duration_ns/1e3:.2f} µs")
+ ```
+
+-**Always wrap in a try/except or helper.** Metric names differ between GPU generations — see [`08-b200-metric-names.md`](08-b200-metric-names.md). A metric that exists on A100 may return `KeyError` on B200.
++**Always wrap in a try/except or helper.** Use the [metric index](08-metric-names.md) to check the report's architecture, then verify the metric was collected.
+
+ ---
+@@ -194,5 +194,5 @@ for n in sorted(action.metric_names()):
+ ```
+
+-This is how I built [`08-b200-metric-names.md`](08-b200-metric-names.md) — by enumerating everything available on sm_100.
++The [metric index](08-metric-names.md) links to architecture-specific references. This enumeration tells you which metrics a particular report contains.
+
+ ---
+@@ -276,5 +276,5 @@ This makes future re-analysis cheap: the raw data lives as JSON, you don't need
+ ## Gotchas
+
+-- **`KeyError` on a metric that "should" exist**: the metric has a different name on this GPU. Check [`08-b200-metric-names.md`](08-b200-metric-names.md) or enumerate with `action.metric_names()`.
++- **`KeyError` on a metric that "should" exist**. Check the [metric index](08-metric-names.md) for the matching chip, then enumerate with `action.metric_names()`.
+ - **`num_instances() == 0`** but you expected per-instance data: the metric wasn't collected in instanced mode, or the section that produces it wasn't requested. Re-run ncu with the right `--section`.
+ - **`has_correlation_ids() == False`** on a source-level metric: `-lineinfo` wasn't on the compile line. Rebuild.
+diff --git a/reference/05-analysis-dimensions.md b/reference/05-analysis-dimensions.md
+index 13343cbcec13f9ca44b1ef95c1a77cf01def2af7..6b9c70a1a7e14c177e0d3511713e7d4a057290c7 100644
+--- a/reference/05-analysis-dimensions.md
++++ b/reference/05-analysis-dimensions.md
+@@ -6,5 +6,5 @@ For each dimension this doc describes:
+
+ - **What you're answering**
+-- **Which metrics to read** (B200 / sm_100 names)
++- **Which metrics to read** (see the [metric index](08-metric-names.md) for chip-specific names)
+ - **How to read them** (what's "normal", what's "bad")
+ - **Which `helpers/` to run**
+@@ -28,5 +28,5 @@ launch__occupancy_limit_registers
+ launch__occupancy_limit_shared_mem
+ launch__occupancy_limit_warps
+-device__attribute_multiprocessor_count         (148 on B200)
++device__attribute_multiprocessor_count
+ sm__maximum_warps_per_active_cycle_pct          (theoretical occupancy %)
+ sm__warps_active.avg.pct_of_peak_sustained_active  (achieved occupancy %)
+@@ -35,5 +35,5 @@ sm__warps_active.avg.pct_of_peak_sustained_active  (achieved occupancy %)
+ **Reading:**
+
+-- **Waves / SM < 1**: grid is too small to fill the chip. On B200 with 148 SMs, if `launch__grid_size < 148 × blocks_per_SM`, some SMs sit idle the entire time. `Est. Speedup` from NCU often hits 50-90% here.
++- **Waves / SM < 1**: the grid does not fill all available block slots. Fewer blocks than reported SMs leave some SMs idle throughout the launch.
+ - **Waves / SM in [1, 2)**: you have a tail wave (partial last wave). Tail effect magnitude is roughly `(last_wave_blocks / wave_size) × (block_exec_time / total_kernel_time)`.
+ - **Waves / SM > 4**: grid is plenty big, scheduling averages out.
+@@ -174,19 +174,16 @@ smsp__pcsamp_warps_issue_stalled_selected                  # productive cycles
+ sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed      # overall TC activity
+ sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active       # per active SM cycle
+-sm__pipe_tensor_subpipe_hmma_cycles_active.avg.pct_of_peak_sustained_elapsed  # BF16/FP16 MMA
+-sm__pipe_tensor_subpipe_imma_cycles_active.avg.pct_of_peak_sustained_elapsed  # INT MMA
+-sm__pipe_tensor_subpipe_dmma_cycles_active.avg.pct_of_peak_sustained_elapsed  # FP64 MMA
+-sm__ops_path_tensor_op_hmma_src_bf16_dst_fp32_sparsity_off.avg       # BF16×BF16→FP32 ops
+ ```
+
++Ada's Compute Workload Analysis section uses `sm__pipe_tensor_cycles_active_v2`.
++See the [metric index](08-metric-names.md) for the chip's tensor-pipe breakdown.
++
+ **Reading:**
+
+ - **`sm__pipe_tensor_cycles_active = 0%`**: no tensor core usage at all. For matmul-ish kernels (attention, GEMM, conv), this is almost always a missed optimization.
+-- **`... = X%` but X << 50%**: tensor cores are being used but underutilized. Usually means data isn't arriving fast enough (Dimension 6) or tile sizes are wrong.
+-- **`... > 50%`** on B200: kernel is doing well on the Tensor-Core front. Focus elsewhere.
+-
+-**Blackwell-specific note:** B200 uses 5th-gen tensor cores with `tcgen05.mma` + TMEM accumulators. Hand-rolled kernels need `tcgen05.alloc`, `tcgen05.mma`, `tcgen05.ld`, `tcgen05.dealloc` PTX. Most projects should use CUTLASS 4.x / cuBLAS instead of hand-rolling. See `../blackwell-cuda-programming.md` at the repo root.
++- **Below a tuned baseline** for the same GPU, dtype, and shape: check data delivery (Dimension 6), tile geometry, and the epilogue.
+
+-**Fix direction:** if you see 0% and the workload is matrix-multiplication-shaped, redesign around MMA. This is usually a major refactor but gives 2-10× on compute-bound paths.
++If a compute-bound matrix kernel has no tensor activity, check the
++[architecture-specific MMA options](06-diagnosis-playbook.md#architecture-feature-map).
+
+ ---
+diff --git a/reference/06-diagnosis-playbook.md b/reference/06-diagnosis-playbook.md
+index 7aac6de589750afaa73248aa374d7de94e1347f2..f3e778c9fdb94e1a57467e4cc2267c5babd148a9 100644
+--- a/reference/06-diagnosis-playbook.md
++++ b/reference/06-diagnosis-playbook.md
+@@ -1,5 +1,5 @@
+ # Diagnosis Playbook — Pattern → Cause → Fix
+
+-For each observed NCU signal, what does it typically mean, and what's the first fix to try? This synthesizes the Blackwell programming principles (the companion `blackwell-cuda-programming.md` at the repo root) with the profiling signals.
++Match the observed Nsight Compute signal to a likely cause and choose a fix for the GPU that generated the report.
+
+ Read this after you've gathered the metrics (via [`05-analysis-dimensions.md`](05-analysis-dimensions.md)) — here you translate metrics into diagnoses and fix directions.
+@@ -19,4 +19,19 @@ For each *observation* below, read:
+ Most kernels will match 2-4 patterns simultaneously. **Rank them by magnitude** using NCU's `Est. Speedup: X%` fields (from `--page details`) and the stall-percentage breakdown. Fix the biggest one first.
+
++## Architecture feature map
++
++| Need | Ada (`sm_89`) | Hopper (`sm_90` / `sm_90a`) | Blackwell (`sm_100` / `sm_100a`) |
++|---|---|---|---|
++| Async global → shared copies | `cp.async` | TMA with `mbarrier` | TMA with `mbarrier` |
++| Tensor Core MMA | `ldmatrix` and warp-level `mma.sync` | Asynchronous warpgroup `wgmma` on `sm_90a` | `tcgen05.mma` on `sm_100a` |
++| MMA accumulators | Registers | Registers. Consider `setmaxnreg` on `sm_90a`. | TMEM with `tcgen05` |
++| Work across CTAs | Independent CTAs | Clusters, shared memory across CTAs, TMA multicast | Clusters and 2-CTA MMA with `tcgen05` |
++| Persistent scheduling | Software tile scheduler | Software tile scheduler | Software tile scheduler or Cluster Launch Control |
++| Low-precision Tensor Core formats | FP8 with software block scaling | FP8 with software block scaling | FP8, FP6, and FP4 with native block-scaled MMA forms |
++| Shared memory per SM | 100 KiB | 228 KiB | 228 KiB on SM100 |
++
++See [Ada](../ada-cuda-programming.md), [Hopper](../hopper-cuda-programming.md),
++and [Blackwell](../blackwell-cuda-programming.md) for programming details.
++
+ ---
+
+@@ -25,5 +40,5 @@ Most kernels will match 2-4 patterns simultaneously. **Rank them by magnitude**
+ **Signals:**
+ - `launch__waves_per_multiprocessor < 0.5`
+-- `launch__grid_size < device__attribute_multiprocessor_count` (e.g., 64 blocks on a 148-SM B200)
++- `launch__grid_size < device__attribute_multiprocessor_count` (64 blocks on a 128-SM RTX 4090, for example)
+ - NCU rule: *"The grid for this launch is configured to execute only N blocks, which is less than the M multiprocessors used."* with `Est. Speedup: 50-90%`
+
+@@ -136,5 +151,5 @@ If `K < 8`: consider batching multiple iterations' results into a vectorized wri
+ - **Unroll the load loop** so 4-8 loads are issued before any value is used. Compiler + hardware reorders.
+ - **Add more independent warps** — raise occupancy (Pattern J).
+-- **`cp.async` (Ampere+) / TMA (Hopper+) / tcgen05.cp (Blackwell)** for bulk async loads that don't block issue.
++- **Stage global data asynchronously** with `cp.async` or TMA, as shown in the feature map.
+
+ **Deeper fixes:**
+@@ -156,11 +171,11 @@ If `K < 8`: consider batching multiple iterations' results into a vectorized wri
+ - Workload is matmul-ish (GEMM, attention, conv).
+
+-**Why:** kernel uses scalar FMA via the ALU pipe instead of tensor cores. On B200, tensor cores can do 16× the FMA throughput of scalar pipes for BF16→FP32.
++**Why:** the kernel's matrix math uses scalar instructions. Check the SASS and confirm that the data type and tile geometry can use a tensor instruction.
+
+-**First-line fix:** use `WMMA` (Ampere+) / `wgmma` (Hopper) / `tcgen05.mma` (Blackwell). If hand-rolling is too much, use CUTLASS 4.x or cuBLAS, which are already tuned for the target arch.
++**First-line fix:** use the MMA path from the feature map or select a CUTLASS or cuBLAS kernel tuned for the target.
+
+ **Deeper fixes:**
+-- Restructure data layout to meet MMA tile-shape constraints (e.g., `m16n8k16` for BF16).
+-- Use shared memory + TMA (Hopper) / TMEM (Blackwell) staging.
++- Restructure the data layout to fit the chosen instruction's operand layouts and tile shape.
++- Stage operands in shared memory and budget accumulator registers or TMEM using the feature map.
+
+ **Exceptions:**
+@@ -299,5 +314,5 @@ If `K < 8`: consider batching multiple iterations' results into a vectorized wri
+
+ **Deeper fixes:**
+-- Multi-stage pipeline (3-4 stages on Blackwell — see Blackwell principle 15). Use `cp.async` / TMA for async loads.
++- Use the feature map to choose the async copy primitive, then tune the number of stages against shared memory use and register limits.
+
+ **Cross-ref:** Blackwell principle 15.
+diff --git a/reference/07-report-template.md b/reference/07-report-template.md
+index 8320a83a32b9568ceb55131924dceb55e782403a..9f487ca09ed26c41bfc160f8c4825651b30a56cb 100644
+--- a/reference/07-report-template.md
++++ b/reference/07-report-template.md
+@@ -13,7 +13,7 @@ Save as `$PROFILE_RUN_DIR/REPORT.md`.
+
+ **Kernel:** `<exact kernel name or template instantiation>`
+-**Target GPU:** NVIDIA B200 (148 SM, CC 10.0)   (or whatever is actually being profiled)
++**Target GPU:** <GPU model, SM count, compute capability>
+ **Nsight Compute:** 2026.x.x
+-**Compile flags:** `nvcc -O2 -std=c++17 -lineinfo -gencode=arch=compute_100,code=sm_100`
++**Compile flags:** <exact nvcc invocation with the native SM target and -lineinfo>
+ **Profile date:** YYYY-MM-DD
+ **Run directory:** `profile/<run_name>/`
+@@ -28,10 +28,11 @@ Save as `$PROFILE_RUN_DIR/REPORT.md`.
+ - Workloads: which real tensors / shapes were used. Cite the workload UUID or shape tuple.
+ - Dispatch paths covered: list each `(SF / template params, grid, block)` combination profiled.
+-- Metric-name caveats: any metric names that differ from stock NCU docs (common on B200 / sm_100).
++- Metric availability and any naming differences for the target GPU.
+
+ Minimal runnable command listing:
+
+     # Compile
+-    nvcc -O2 -std=c++17 -lineinfo -gencode=arch=compute_100,code=sm_100 harness.cu -o harness
++    SM=89  # Replace with the target used in the report.
++    nvcc -O2 -std=c++17 -lineinfo "-gencode=arch=compute_${SM},code=sm_${SM}" harness.cu -o harness
+
+     # Profile (full + PM)
+diff --git a/reference/08-b200-metric-names.md b/reference/08-b200-metric-names.md
+index 6125289cd0c82123c0a3f68cfe3788ee3259ece8..d94991595faadad69bea89ca851e1cc2bac94034 100644
+--- a/reference/08-b200-metric-names.md
++++ b/reference/08-b200-metric-names.md
+@@ -1,232 +1,3 @@
+-# B200 (sm_100) Metric Name Reference
++# B200 Metric Names
+
+-The stock `ncu_profile_skill.md` in older docs references metric names that **don't exist on B200 / sm_100**. This doc lists the actual names available in Nsight Compute 2026.1 on B200 and flags which names are different from older GPUs.
+-
+-If a metric returns `None` on your kernel, first check this doc, then enumerate available names:
+-
+-```python
+-action.metric_names()
+-```
+-
+----
+-
+-## Metric names that changed
+-
+-| Stock skill name (older GPU) | B200 / sm_100 name |
+-|---|---|
+-| `smsp__inst_executed_op_global_ld.sum` | **`smsp__sass_inst_executed_op_global_ld.sum`** |
+-| `smsp__inst_executed_op_global_st.sum` | **`smsp__sass_inst_executed_op_global_st.sum`** |
+-| `smsp__inst_executed_op_local_ld.sum` | **`smsp__sass_inst_executed_op_local_ld.sum`** |
+-| `smsp__inst_executed_op_local_st.sum` | **`smsp__sass_inst_executed_op_local_st.sum`** |
+-| `smsp__inst_executed_op_shared_ld.sum` | **`smsp__sass_inst_executed_op_shared_ld.sum`** |
+-| `smsp__inst_executed_op_shared_st.sum` | **`smsp__sass_inst_executed_op_shared_st.sum`** |
+-| `l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_ld.ratio` | (not available directly; compute from `l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum / l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum`) |
+-| `dram__bytes.sum` | (not directly; use `dram__bytes_read.sum + dram__bytes_write.sum`) |
+-| `sm__inst_executed_pipe_fmaheavy.*` | *not present on B200* — use `sm__inst_executed_pipe_fma.*` instead |
+-| `smsp__warps_issue_stalled_<reason>_per_issue_active.pct` | **`smsp__average_warps_issue_stalled_<reason>_per_issue_active.ratio`** (note `average_` prefix and `ratio` suffix) |
+-
+----
+-
+-## Canonical sm_100 metric set (curated)
+-
+-These metric names have been confirmed to exist and return meaningful values on B200 / sm_100 with Nsight Compute 2026.1. Always verify for your specific ncu version by enumerating with `action.metric_names()` — NVIDIA occasionally renames metrics between releases.
+-
+-### Launch geometry / occupancy
+-```
+-launch__grid_size
+-launch__block_size
+-launch__grid_dim_x, launch__grid_dim_y, launch__grid_dim_z
+-launch__block_dim_x, launch__block_dim_y, launch__block_dim_z
+-launch__thread_count
+-launch__waves_per_multiprocessor
+-launch__registers_per_thread
+-launch__shared_mem_per_block
+-launch__shared_mem_per_block_static
+-launch__shared_mem_per_block_dynamic
+-launch__occupancy_limit_blocks
+-launch__occupancy_limit_registers
+-launch__occupancy_limit_shared_mem
+-launch__occupancy_limit_warps
+-device__attribute_multiprocessor_count
+-device__attribute_max_warps_per_multiprocessor
+-sm__maximum_warps_per_active_cycle_pct              # theoretical occupancy %
+-```
+-
+-### SOL (Speed-of-Light) / throughput
+-```
+-sm__throughput.avg.pct_of_peak_sustained_elapsed
+-gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed
+-gpu__compute_memory_access_throughput.avg.pct_of_peak_sustained_elapsed
+-gpu__compute_memory_request_throughput.avg.pct_of_peak_sustained_elapsed
+-l1tex__throughput.avg.pct_of_peak_sustained_active
+-lts__throughput.avg.pct_of_peak_sustained_elapsed
+-dram__bytes_read.sum
+-dram__bytes_read.sum.pct_of_peak_sustained_elapsed
+-dram__bytes_read.sum.per_second                       # achieved BW
+-dram__bytes_write.sum
+-dram__bytes_write.sum.pct_of_peak_sustained_elapsed
+-dram__sectors_read.sum
+-dram__sectors_write.sum
+-```
+-
+-### Timing
+-```
+-gpu__time_duration.sum                                # units: ns (check .unit())
+-smsp__cycles_active.avg
+-smsp__issue_active.avg.per_cycle_active               # issue rate per scheduler
+-smsp__issue_active.avg.pct_of_peak_sustained_active
+-```
+-
+-### Warp activity
+-```
+-sm__warps_active.avg.pct_of_peak_sustained_active     # achieved occupancy %
+-sm__warps_active.avg.per_cycle_active
+-sm__warps_active.max.per_cycle_active
+-sm__warps_active.min.per_cycle_active
+-smsp__warps_active.avg.per_cycle_active               # per sub-partition
+-smsp__warps_eligible.avg.per_cycle_active
+-smsp__warps_eligible.max.per_cycle_active
+-```
+-
+-### Compute pipelines
+-```
+-sm__inst_executed.avg.per_cycle_active                # IPC
+-sm__inst_executed_pipe_fma.avg.pct_of_peak_sustained_active
+-sm__inst_executed_pipe_fma.avg.pct_of_peak_sustained_elapsed
+-sm__inst_executed_pipe_alu.avg.pct_of_peak_sustained_active
+-sm__inst_executed_pipe_alu.avg.pct_of_peak_sustained_elapsed
+-sm__inst_executed_pipe_lsu.avg.pct_of_peak_sustained_active
+-sm__inst_executed_pipe_lsu.avg.pct_of_peak_sustained_elapsed
+-sm__inst_executed_pipe_xu.avg.pct_of_peak_sustained_active
+-sm__inst_executed_pipe_fp64.avg.pct_of_peak_sustained_active
+-sm__inst_executed_pipe_adu.avg.pct_of_peak_sustained_active
+-
+-sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active
+-sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed
+-sm__pipe_tensor_subpipe_hmma_cycles_active.avg.pct_of_peak_sustained_elapsed
+-sm__pipe_tensor_subpipe_imma_cycles_active.avg.pct_of_peak_sustained_elapsed
+-sm__pipe_tensor_subpipe_dmma_cycles_active.avg.pct_of_peak_sustained_elapsed
+-sm__ops_path_tensor_op_hmma_src_bf16_dst_fp32_sparsity_off.avg   # raw BF16→FP32 tensor ops
+-```
+-
+-### Cache hit rates
+-```
+-l1tex__t_sector_hit_rate.pct                                       # overall L1
+-lts__t_sector_hit_rate.pct                                         # overall L2
+-l1tex__t_sector_pipe_lsu_mem_global_op_ld_hit_rate.pct             # L1 hit on global loads
+-l1tex__t_sector_pipe_lsu_mem_global_op_st_hit_rate.pct             # L1 hit on global stores
+-```
+-
+-### Memory access counts & sectors
+-```
+-smsp__sass_inst_executed_op_global_ld.sum                          # global LD instruction count
+-smsp__sass_inst_executed_op_global_st.sum                          # global ST count
+-smsp__sass_inst_executed_op_local_ld.sum                           # local LD (register spill)
+-smsp__sass_inst_executed_op_local_st.sum                           # local ST (register spill)
+-smsp__sass_inst_executed_op_shared.sum                             # total shared mem ops
+-smsp__sass_inst_executed_op_shared_ld.sum
+-smsp__sass_inst_executed_op_shared_st.sum
+-
+-l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum                     # L1 sectors for global LD
+-l1tex__t_sectors_pipe_lsu_mem_global_op_ld_lookup_hit.sum
+-l1tex__t_sectors_pipe_lsu_mem_global_op_ld_lookup_miss.sum
+-l1tex__t_sectors_pipe_lsu_mem_global_op_st.sum                     # L1 sectors for global ST
+-l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum                    # LD request count
+-l1tex__t_requests_pipe_lsu_mem_global_op_st.sum                    # ST request count
+-# sectors/request = sectors.sum / requests.sum (ideal = 4 for 128B coalesced)
+-smsp__sass_average_data_bytes_per_sector_mem_global_op_st.ratio    # store efficiency (max 32)
+-```
+-
+-### Stall reasons — aggregate ratios
+-```
+-smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio
+-smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active.ratio
+-smsp__average_warps_issue_stalled_wait_per_issue_active.ratio
+-smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio
+-smsp__average_warps_issue_stalled_membar_per_issue_active.ratio
+-smsp__average_warps_issue_stalled_math_pipe_throttle_per_issue_active.ratio
+-smsp__average_warps_issue_stalled_mio_throttle_per_issue_active.ratio
+-smsp__average_warps_issue_stalled_lg_throttle_per_issue_active.ratio
+-smsp__average_warps_issue_stalled_tex_throttle_per_issue_active.ratio
+-smsp__average_warps_issue_stalled_not_selected_per_issue_active.ratio
+-smsp__average_warps_issue_stalled_branch_resolving_per_issue_active.ratio
+-smsp__average_warps_issue_stalled_dispatch_stall_per_issue_active.ratio
+-smsp__average_warps_issue_stalled_drain_per_issue_active.ratio
+-smsp__average_warps_issue_stalled_no_instruction_per_issue_active.ratio
+-smsp__average_warps_issue_stalled_sleeping_per_issue_active.ratio
+-smsp__average_warps_issue_stalled_misc_per_issue_active.ratio
+-smsp__average_warps_issue_stalled_selected_per_issue_active.ratio       # productive (= 1.0)
+-```
+-
+-### Stall reasons — per-PC (requires `--set source --section SourceCounters`)
+-```
+-smsp__pcsamp_sample_count                                           # total sample count
+-smsp__pcsamp_warps_issue_stalled_long_scoreboard                    # per-PC counts
+-smsp__pcsamp_warps_issue_stalled_short_scoreboard
+-smsp__pcsamp_warps_issue_stalled_wait
+-smsp__pcsamp_warps_issue_stalled_barrier
+-smsp__pcsamp_warps_issue_stalled_math_pipe_throttle
+-smsp__pcsamp_warps_issue_stalled_mio_throttle
+-smsp__pcsamp_warps_issue_stalled_lg_throttle
+-smsp__pcsamp_warps_issue_stalled_tex_throttle
+-smsp__pcsamp_warps_issue_stalled_not_selected
+-smsp__pcsamp_warps_issue_stalled_dispatch_stall
+-smsp__pcsamp_warps_issue_stalled_drain
+-smsp__pcsamp_warps_issue_stalled_no_instructions
+-smsp__pcsamp_warps_issue_stalled_selected
+-smsp__pcsamp_warps_issue_stalled_branch_resolving
+-smsp__pcsamp_warps_issue_stalled_membar
+-```
+-
+-Each of these has `num_instances() > 0` with `correlation_ids()` that map to PCs. Use `action.source_info(pc)` to map PCs to `(file, line)`.
+-
+-### PM sampling (time series)
+-```
+-pmsampling:smsp__warps_issue_stalled_long_scoreboard.avg
+-pmsampling:smsp__warps_issue_stalled_short_scoreboard.avg
+-pmsampling:smsp__warps_issue_stalled_wait.avg
+-pmsampling:smsp__warps_issue_stalled_dispatch_stall.avg
+-pmsampling:smsp__warps_issue_stalled_branch_resolving.avg
+-pmsampling:smsp__warps_issue_stalled_math_pipe_throttle.avg
+-pmsampling:smsp__warps_issue_stalled_mio_throttle.avg
+-pmsampling:smsp__warps_issue_stalled_lg_throttle.avg
+-pmsampling:smsp__warps_issue_stalled_no_instruction.avg
+-pmsampling:smsp__warps_issue_stalled_drain.avg
+-pmsampling:smsp__warps_issue_stalled_sleeping.avg
+-pmsampling:smsp__warps_issue_stalled_misc.avg
+-pmsampling:smsp__warps_issue_stalled_barrier.avg
+-pmsampling:smsp__warps_issue_stalled_tex_throttle.avg
+-```
+-
+-Note: some `pmsampling:` metrics (notably `pmsampling:sm__throughput.*` and `pmsampling:dram__throughput.*`) may return empty instance arrays depending on ncu version / driver / GPU pair — always check `m.num_instances() > 0` before using. When SM/DRAM timelines are empty, the stall-reason timelines (`pmsampling:smsp__warps_issue_stalled_*`) usually tell the same story and are more reliably populated.
+-
+----
+-
+-## Discovering metrics for new GPUs
+-
+-When running on a GPU other than B200:
+-
+-```bash
+-# All available metrics for a given chip
+-ncu --query-metrics --chip gb202        # B200 = GB202 / gb202 in some docs
+-
+-# Filter by name pattern
+-ncu --query-metrics --chip gb202 | grep -i pmsampling
+-ncu --query-metrics --chip gb202 | grep -i issue_stalled
+-
+-# Valid chip names: gb202 (B200), gh200 (H200 / Hopper), ga102 (Ampere), etc.
+-```
+-
+-From Python, you can also enumerate per-report:
+-```python
+-all_names = action.metric_names()      # all metrics collected in this report
+-```
+-
+----
+-
+-## Gotchas
+-
+-1. **Metric exists in ncu's list but returns `None` from Python**: the metric wasn't *collected* in this report. Rerun ncu with the right `--section` or `--set`.
+-2. **Metric value is `0.0`**: either the hardware counter reports zero (e.g., no tensor core activity), or the metric is synthetic and depends on other metrics that weren't collected.
+-3. **`.avg` vs `.sum` vs `.max`**: each aggregate is a separate metric name. `.avg` is most commonly useful for rates / percentages; `.sum` for counts; `.max` for worst-case analysis.
+-4. **`pct_of_peak_sustained_elapsed` vs `pct_of_peak_sustained_active`**: `_elapsed` normalizes against total kernel time (including idle SMs); `_active` normalizes against cycles where the SM was actually running. `_elapsed` is more honest for under-utilized kernels.
++See the [SM100 metric reference](08-sm100-metric-names.md).
+diff --git a/reference/08-metric-names.md b/reference/08-metric-names.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..45d271c407b71bf119f3fea6e23c46fc5bbd3096
+--- /dev/null
++++ b/reference/08-metric-names.md
+@@ -0,0 +1,41 @@
++# Nsight Compute Metric Names
++
++| Compute capability | Nsight Compute chip IDs | Reference |
++|---|---|---|
++| 8.9 (Ada) | `ad102`, `ad104` | [SM89 metric names](08-sm89-metric-names.md) |
++| 9.0 (Hopper) | `gh100` | [SM90 metric names](08-sm90-metric-names.md) |
++| 10.0 (data-center Blackwell) | `gb100` for B200 | [SM100 metric names](08-sm100-metric-names.md) |
++
++H100 and H200 use the GH100 chip catalog. GH200 names the Grace Hopper superchip. GB202 names a separate Blackwell chip, used in GPUs such as the RTX 5090.
++
++## Check the installed catalog and the report
++
++```bash
++ncu --list-chips
++ncu --query-metrics --chips ad102 --query-metrics-mode all > ad102-metrics.txt
++```
++
++Change the chip ID for the target GPU. This query works without the target GPU installed. To list eligible PM sampling counters, add `--query-metrics-collection pmsampling`.
++
++On the target GPU, collect a representative kernel with `ncu --set full`.
++Use `action.metric_names()` on the resulting report to see the counters it
++contains. If a supported counter is absent, request its exact name with
++`--metrics` or add its section. A collected value of zero is significant.
++
++`analyze_reports.py` reads `device__attribute_compute_capability_major` and
++`device__attribute_compute_capability_minor` from each action. It uses common
++metrics for other compute capabilities. For older reports missing either
++attribute, it includes any architecture-specific counters already present.
++The summary uses stable keys for Ada's renamed tensor counters. The full
++JSON archive retains the collected names.
++In comparison tables, `N/A` means the metric belongs to another report's
++selection. `None` means the metric was selected but its value is unavailable.
++
++Common measures include `gpu__time_duration.sum`,
++`sm__warps_active.avg.pct_of_peak_sustained_active`,
++`sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed`, and
++`dram__bytes_read.sum` / `dram__bytes_write.sum`. Compute per-pipe utilization
++against the corresponding chip's own peak. A percentage from an Ada report
++and the same percentage from a Hopper report can represent different rates.
++
++[Nsight Compute CLI metric query options](https://docs.nvidia.com/nsight-compute/NsightComputeCli/)
+diff --git a/reference/08-sm100-metric-names.md b/reference/08-sm100-metric-names.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..adcc3f74b56cb59d4d33635202489e93ab49d8d7
+--- /dev/null
++++ b/reference/08-sm100-metric-names.md
+@@ -0,0 +1,220 @@
++# B200 (sm_100) Metric Name Reference
++
++The stock `ncu_profile_skill.md` in older docs references metric names that **don't exist on B200 / sm_100**. This doc lists the actual names available in Nsight Compute 2026.1 on B200 and flags which names are different from older GPUs.
++
++If a metric returns `None` on your kernel, first check this doc, then enumerate available names:
++
++```python
++action.metric_names()
++```
++
++---
++
++## Metric names that changed
++
++| Stock skill name (older GPU) | B200 / sm_100 name |
++|---|---|
++| `smsp__inst_executed_op_global_ld.sum` | **`smsp__sass_inst_executed_op_global_ld.sum`** |
++| `smsp__inst_executed_op_global_st.sum` | **`smsp__sass_inst_executed_op_global_st.sum`** |
++| `smsp__inst_executed_op_local_ld.sum` | **`smsp__sass_inst_executed_op_local_ld.sum`** |
++| `smsp__inst_executed_op_local_st.sum` | **`smsp__sass_inst_executed_op_local_st.sum`** |
++| `smsp__inst_executed_op_shared_ld.sum` | **`smsp__sass_inst_executed_op_shared_ld.sum`** |
++| `smsp__inst_executed_op_shared_st.sum` | **`smsp__sass_inst_executed_op_shared_st.sum`** |
++| `l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_ld.ratio` | (not available directly; compute from `l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum / l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum`) |
++| `dram__bytes.sum` | (not directly; use `dram__bytes_read.sum + dram__bytes_write.sum`) |
++| `sm__inst_executed_pipe_fmaheavy.*` | Use `sm__inst_executed_pipe_fma.*` for aggregate FMA utilization. The GB100 catalog also lists split FMA pipes. |
++| `smsp__warps_issue_stalled_<reason>_per_issue_active.pct` | **`smsp__average_warps_issue_stalled_<reason>_per_issue_active.ratio`** (note `average_` prefix and `ratio` suffix) |
++
++---
++
++## Canonical sm_100 metric set (curated)
++
++These metric names have been confirmed to exist and return meaningful values on B200 / sm_100 with Nsight Compute 2026.1. Always verify for your specific ncu version by enumerating with `action.metric_names()` — NVIDIA occasionally renames metrics between releases.
++
++### Launch geometry / occupancy
++```
++launch__grid_size
++launch__block_size
++launch__grid_dim_x, launch__grid_dim_y, launch__grid_dim_z
++launch__block_dim_x, launch__block_dim_y, launch__block_dim_z
++launch__thread_count
++launch__waves_per_multiprocessor
++launch__registers_per_thread
++launch__shared_mem_per_block
++launch__shared_mem_per_block_static
++launch__shared_mem_per_block_dynamic
++launch__occupancy_limit_blocks
++launch__occupancy_limit_registers
++launch__occupancy_limit_shared_mem
++launch__occupancy_limit_warps
++device__attribute_multiprocessor_count
++device__attribute_max_warps_per_multiprocessor
++sm__maximum_warps_per_active_cycle_pct              # theoretical occupancy %
++```
++
++### SOL (Speed-of-Light) / throughput
++```
++sm__throughput.avg.pct_of_peak_sustained_elapsed
++gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed
++gpu__compute_memory_access_throughput.avg.pct_of_peak_sustained_elapsed
++gpu__compute_memory_request_throughput.avg.pct_of_peak_sustained_elapsed
++l1tex__throughput.avg.pct_of_peak_sustained_active
++lts__throughput.avg.pct_of_peak_sustained_elapsed
++dram__bytes_read.sum
++dram__bytes_read.sum.pct_of_peak_sustained_elapsed
++dram__bytes_read.sum.per_second                       # achieved BW
++dram__bytes_write.sum
++dram__bytes_write.sum.pct_of_peak_sustained_elapsed
++dram__sectors_read.sum
++dram__sectors_write.sum
++```
++
++### Timing
++```
++gpu__time_duration.sum                                # units: ns (check .unit())
++smsp__cycles_active.avg
++smsp__issue_active.avg.per_cycle_active               # issue rate per scheduler
++smsp__issue_active.avg.pct_of_peak_sustained_active
++```
++
++### Warp activity
++```
++sm__warps_active.avg.pct_of_peak_sustained_active     # achieved occupancy %
++sm__warps_active.avg.per_cycle_active
++sm__warps_active.max.per_cycle_active
++sm__warps_active.min.per_cycle_active
++smsp__warps_active.avg.per_cycle_active               # per sub-partition
++smsp__warps_eligible.avg.per_cycle_active
++smsp__warps_eligible.max.per_cycle_active
++```
++
++### Compute pipelines
++```
++sm__inst_executed.avg.per_cycle_active                # IPC
++sm__inst_executed_pipe_fma.avg.pct_of_peak_sustained_active
++sm__inst_executed_pipe_fma.avg.pct_of_peak_sustained_elapsed
++sm__inst_executed_pipe_alu.avg.pct_of_peak_sustained_active
++sm__inst_executed_pipe_alu.avg.pct_of_peak_sustained_elapsed
++sm__inst_executed_pipe_lsu.avg.pct_of_peak_sustained_active
++sm__inst_executed_pipe_lsu.avg.pct_of_peak_sustained_elapsed
++sm__inst_executed_pipe_xu.avg.pct_of_peak_sustained_active
++sm__inst_executed_pipe_fp64.avg.pct_of_peak_sustained_active
++sm__inst_executed_pipe_adu.avg.pct_of_peak_sustained_active
++
++sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active
++sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed
++sm__pipe_tensor_subpipe_hmma_cycles_active.avg.pct_of_peak_sustained_elapsed
++sm__pipe_tensor_subpipe_imma_cycles_active.avg.pct_of_peak_sustained_elapsed
++sm__pipe_tensor_subpipe_dmma_cycles_active.avg.pct_of_peak_sustained_elapsed
++sm__ops_path_tensor_op_hmma_src_bf16_dst_fp32_sparsity_off.avg   # raw BF16→FP32 tensor ops
++```
++
++### Cache hit rates
++```
++l1tex__t_sector_hit_rate.pct                                       # overall L1
++lts__t_sector_hit_rate.pct                                         # overall L2
++l1tex__t_sector_pipe_lsu_mem_global_op_ld_hit_rate.pct             # L1 hit on global loads
++l1tex__t_sector_pipe_lsu_mem_global_op_st_hit_rate.pct             # L1 hit on global stores
++```
++
++### Memory access counts & sectors
++```
++smsp__sass_inst_executed_op_global_ld.sum                          # global LD instruction count
++smsp__sass_inst_executed_op_global_st.sum                          # global ST count
++smsp__sass_inst_executed_op_local_ld.sum                           # local LD (register spill)
++smsp__sass_inst_executed_op_local_st.sum                           # local ST (register spill)
++smsp__sass_inst_executed_op_shared.sum                             # total shared mem ops
++smsp__sass_inst_executed_op_shared_ld.sum
++smsp__sass_inst_executed_op_shared_st.sum
++
++l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum                     # L1 sectors for global LD
++l1tex__t_sectors_pipe_lsu_mem_global_op_ld_lookup_hit.sum
++l1tex__t_sectors_pipe_lsu_mem_global_op_ld_lookup_miss.sum
++l1tex__t_sectors_pipe_lsu_mem_global_op_st.sum                     # L1 sectors for global ST
++l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum                    # LD request count
++l1tex__t_requests_pipe_lsu_mem_global_op_st.sum                    # ST request count
++# sectors/request = sectors.sum / requests.sum (ideal = 4 for 128B coalesced)
++smsp__sass_average_data_bytes_per_sector_mem_global_op_st.ratio    # store efficiency (max 32)
++```
++
++### Stall reasons — aggregate ratios
++```
++smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio
++smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active.ratio
++smsp__average_warps_issue_stalled_wait_per_issue_active.ratio
++smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio
++smsp__average_warps_issue_stalled_membar_per_issue_active.ratio
++smsp__average_warps_issue_stalled_math_pipe_throttle_per_issue_active.ratio
++smsp__average_warps_issue_stalled_mio_throttle_per_issue_active.ratio
++smsp__average_warps_issue_stalled_lg_throttle_per_issue_active.ratio
++smsp__average_warps_issue_stalled_tex_throttle_per_issue_active.ratio
++smsp__average_warps_issue_stalled_not_selected_per_issue_active.ratio
++smsp__average_warps_issue_stalled_branch_resolving_per_issue_active.ratio
++smsp__average_warps_issue_stalled_dispatch_stall_per_issue_active.ratio
++smsp__average_warps_issue_stalled_drain_per_issue_active.ratio
++smsp__average_warps_issue_stalled_no_instruction_per_issue_active.ratio
++smsp__average_warps_issue_stalled_sleeping_per_issue_active.ratio
++smsp__average_warps_issue_stalled_misc_per_issue_active.ratio
++smsp__average_warps_issue_stalled_selected_per_issue_active.ratio       # productive (= 1.0)
++```
++
++### Stall reasons — per-PC (requires `--set source --section SourceCounters`)
++```
++smsp__pcsamp_sample_count                                           # total sample count
++smsp__pcsamp_warps_issue_stalled_long_scoreboard                    # per-PC counts
++smsp__pcsamp_warps_issue_stalled_short_scoreboard
++smsp__pcsamp_warps_issue_stalled_wait
++smsp__pcsamp_warps_issue_stalled_barrier
++smsp__pcsamp_warps_issue_stalled_math_pipe_throttle
++smsp__pcsamp_warps_issue_stalled_mio_throttle
++smsp__pcsamp_warps_issue_stalled_lg_throttle
++smsp__pcsamp_warps_issue_stalled_tex_throttle
++smsp__pcsamp_warps_issue_stalled_not_selected
++smsp__pcsamp_warps_issue_stalled_dispatch_stall
++smsp__pcsamp_warps_issue_stalled_drain
++smsp__pcsamp_warps_issue_stalled_no_instructions
++smsp__pcsamp_warps_issue_stalled_selected
++smsp__pcsamp_warps_issue_stalled_branch_resolving
++smsp__pcsamp_warps_issue_stalled_membar
++```
++
++Each of these has `num_instances() > 0` with `correlation_ids()` that map to PCs. Use `action.source_info(pc)` to map PCs to `(file, line)`.
++
++### PM sampling (time series)
++```
++pmsampling:smsp__warps_issue_stalled_long_scoreboard.avg
++pmsampling:smsp__warps_issue_stalled_short_scoreboard.avg
++pmsampling:smsp__warps_issue_stalled_wait.avg
++pmsampling:smsp__warps_issue_stalled_dispatch_stall.avg
++pmsampling:smsp__warps_issue_stalled_branch_resolving.avg
++pmsampling:smsp__warps_issue_stalled_math_pipe_throttle.avg
++pmsampling:smsp__warps_issue_stalled_mio_throttle.avg
++pmsampling:smsp__warps_issue_stalled_lg_throttle.avg
++pmsampling:smsp__warps_issue_stalled_no_instruction.avg
++pmsampling:smsp__warps_issue_stalled_drain.avg
++pmsampling:smsp__warps_issue_stalled_sleeping.avg
++pmsampling:smsp__warps_issue_stalled_misc.avg
++pmsampling:smsp__warps_issue_stalled_barrier.avg
++pmsampling:smsp__warps_issue_stalled_tex_throttle.avg
++```
++
++Note: some `pmsampling:` metrics (notably `pmsampling:sm__throughput.*` and `pmsampling:dram__throughput.*`) may return empty instance arrays depending on ncu version / driver / GPU pair — always check `m.num_instances() > 0` before using. When SM/DRAM timelines are empty, the stall-reason timelines (`pmsampling:smsp__warps_issue_stalled_*`) usually tell the same story and are more reliably populated.
++
++---
++
++## Querying the Blackwell catalog
++
++```bash
++ncu --query-metrics --chips gb100 --query-metrics-mode all > gb100-metrics.txt
++```
++
++GB100 is the B200 chip. See the [metric index](08-metric-names.md) for other chips and how to check what's in a report.
++
++---
++
++## Gotchas
++
++1. **Metric exists in ncu's list but returns `None` from Python**: the metric wasn't *collected* in this report. Rerun ncu with the right `--section` or `--set`.
++2. **Metric value is `0.0`**: either the hardware counter reports zero (e.g., no tensor core activity), or the metric is synthetic and depends on other metrics that weren't collected.
++3. **`.avg` vs `.sum` vs `.max`**: each aggregate is a separate metric name. `.avg` is most commonly useful for rates / percentages; `.sum` for counts; `.max` for worst-case analysis.
++4. **`pct_of_peak_sustained_elapsed` vs `pct_of_peak_sustained_active`**: `_elapsed` normalizes against total kernel time (including idle SMs); `_active` normalizes against cycles where the SM was actually running. `_elapsed` is more honest for under-utilized kernels.
+diff --git a/reference/08-sm89-metric-names.md b/reference/08-sm89-metric-names.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..eaf91676b6970e989fa3ef28cb5229a58131170e
+--- /dev/null
++++ b/reference/08-sm89-metric-names.md
+@@ -0,0 +1,29 @@
++# Ada (SM89) Metric Names
++
++The following names are listed in the AD102 and AD104 catalogs of Nsight
++Compute 2026.1. Use AD102 for GPUs such as RTX 4090 and L40S, and AD104 for L4.
++
++| Metric | Use |
++|---|---|
++| `sm__inst_executed_pipe_fma.avg.pct_of_peak_sustained_active` | Aggregate FMA saturation |
++| `sm__inst_executed_pipe_fmaheavy.avg.pct_of_peak_sustained_active` | Activity of the FMA-heavy pipe |
++| `sm__inst_executed_pipe_fmalite.avg.pct_of_peak_sustained_active` | Activity of the FMA-lite pipe |
++| `sm__pipe_tensor_cycles_active_v2.avg.pct_of_peak_sustained_elapsed` | Aggregate tensor-pipe activity |
++| `sm__pipe_tensor_op_hmma_cycles_active_v2.avg.pct_of_peak_sustained_elapsed` | Floating-point tensor-pipe activity |
++| `sm__pipe_tensor_op_imma_cycles_active_v2.avg.pct_of_peak_sustained_elapsed` | Integer tensor-pipe activity |
++
++The Compute Workload Analysis section selects these `_v2` names on Ada
++in Nsight Compute 2026.1. Older reports may have the corresponding
++names without `_v2`.
++
++Each FMA counter uses its own peak for normalization. Use the aggregate
++counter for comparisons. Inspect the actual instruction and dtype in source
++or SASS when attributing floating-point tensor activity to FP8.
++
++```bash
++ncu --query-metrics --chips ad102 --query-metrics-mode all > ad102-metrics.txt
++ncu --query-metrics --chips ad104 --query-metrics-mode all > ad104-metrics.txt
++```
++
++Check which metrics were collected before using the values. See the
++[metric index](08-metric-names.md) and [Ada programming guide](../ada-cuda-programming.md).
+diff --git a/reference/08-sm90-metric-names.md b/reference/08-sm90-metric-names.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a05d6eb2650b21e86371717d3daf724a19c0646
+--- /dev/null
++++ b/reference/08-sm90-metric-names.md
+@@ -0,0 +1,22 @@
++# Hopper (SM90) Metric Names
++
++The following names are listed in the GH100 catalog of Nsight Compute
++2026.1. Use this reference for both `sm_90` and `sm_90a` code.
++
++| Metric | Use |
++|---|---|
++| `sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed` | Aggregate tensor-pipe activity |
++| `sm__pipe_tensor_op_hmma_cycles_active.avg.pct_of_peak_sustained_elapsed` | Floating-point tensor-pipe activity in Compute Workload Analysis |
++| `sm__pipe_tensor_op_hmma_type_hmma_hgmma_qgmma_cycles_active.avg.pct_of_peak_sustained_elapsed` | Combined floating-point tensor-pipe activity |
++| `sm__pipe_tensor_op_dmma_cycles_active.avg.pct_of_peak_sustained_elapsed` | FP64 tensor-pipe activity |
++| `sm__ops_path_tensor_op_hmma_src_bf16_dst_fp32_sparsity_off.avg` | Dense BF16-to-FP32 tensor operations |
++
++Use the combined pipe counter alongside SASS and stall samples when
++diagnosing WGMMA. The counter includes multiple instruction types.
++
++```bash
++ncu --query-metrics --chips gh100 --query-metrics-mode all > gh100-metrics.txt
++```
++
++Check which metrics were collected before using the values. See the
++[metric index](08-metric-names.md) and [Hopper programming guide](../hopper-cuda-programming.md).
+diff --git a/reference/09-common-issues.md b/reference/09-common-issues.md
+index d579ff7d3244c8e9b7e1e1f5af77108e17037736..75bbebf2512bdfa5c5520024cad5d115fdcbac5a 100644
+--- a/reference/09-common-issues.md
++++ b/reference/09-common-issues.md
+@@ -9,4 +9,7 @@ Collected solutions for the recurring frustrations of profiling CUDA kernels.
+ ### `ERR_NVGPUCTRPERM: The user does not have permission to access NVIDIA GPU Performance Counters on the target device`
+
++This can occur on Ada workstation GPUs as well as data-center GPUs. The
++driver's profiling permission policy controls who can collect counters.
++
+ Two solutions:
+
+@@ -70,4 +73,8 @@ For JIT / framework-integrated builds:
+ 4. **Specific PM metric just isn't available on your GPU / driver / ncu combination.** Some `pmsampling:sm__throughput.*` or `pmsampling:dram__throughput.*` variants may return empty instance arrays even when other `pmsampling:smsp__warps_issue_stalled_*` series work fine on the same report. Always check `m.num_instances() > 0`; if the SM/DRAM timeline is empty, the stall-reason timelines are a reliable proxy.
+
++For Ada and Hopper, check the configured Nsight Compute sections and the
++sample counts in the actual report before plotting. Use launch waves and
++per-SM active-cycle statistics when the report has no timeline data.
++
+ ---
+
+@@ -89,5 +96,5 @@ For JIT / framework-integrated builds:
+ ## Metric returns `None`
+
+-1. **Wrong metric name.** See `08-b200-metric-names.md`. Many stock docs use names that don't exist on B200.
++1. **Wrong metric name.** Check the target chip's entry in the [metric index](08-metric-names.md).
+ 2. **Metric not in the collected sections.** Add the relevant `--section` or `--set`.
+ 3. **Value is legitimately missing.** Some metrics (like tensor pipe counters) return 0 rather than None when the feature wasn't used; but others return None for hardware not present.
+@@ -178,5 +185,5 @@ ncu handles CUDA Graph launches fine — each captured kernel shows up as a sepa
+
+ It depends on the kernel type:
+-- GEMM / matmul: should be 50%+ on B200. Below 30% is bad.
++- GEMM / matmul: compare tensor-pipe activity and achieved throughput with a tuned kernel for the same GPU, shape, and dtype.
+ - Element-wise / reduction: usually 10-30%, because they're DRAM-BW-bound.
+ - Attention / recurrence kernels: varies wildly; compare against a reference implementation.
+diff --git a/tests/test_report_architectures.py b/tests/test_report_architectures.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d7eddeec218b82408e950e57f4e1743713d2b5eb
+--- /dev/null
++++ b/tests/test_report_architectures.py
+@@ -0,0 +1,82 @@
++"""Exercise per-report metric selection without a GPU or Nsight Compute."""
++
++import importlib.util
++import json
++import sys
++from pathlib import Path
++from tempfile import TemporaryDirectory
++from types import SimpleNamespace
++from unittest import TestCase, mock
++
++
++SCRIPT = Path(__file__).resolve().parents[1] / "helpers" / "analyze_reports.py"
++ADA_TENSOR = "sm__pipe_tensor_op_hmma_cycles_active_v2.avg.pct_of_peak_sustained_elapsed"
++TENSOR_KEY = "sm__pipe_tensor_op_hmma_cycles_active.avg.pct_of_peak_sustained_elapsed"
++HOPPER_DMMA = "sm__pipe_tensor_op_dmma_cycles_active.avg.pct_of_peak_sustained_elapsed"
++BLACKWELL_DMMA = "sm__pipe_tensor_subpipe_dmma_cycles_active.avg.pct_of_peak_sustained_elapsed"
++
++
++class ReportAction:
++    def __init__(self, metrics, capability=None):
++        self.metrics = metrics.copy()
++        if capability is not None:
++            major, minor = capability
++            self.metrics["device__attribute_compute_capability_major"] = major
++            self.metrics["device__attribute_compute_capability_minor"] = minor
++
++    def __getitem__(self, name):
++        value = self.metrics[name]
++        return SimpleNamespace(value=lambda: value)
++
++    def metric_names(self):
++        return list(self.metrics)
++
++    def name(self):
++        return "test_kernel"
++
++
++class ReportArchitectureTest(TestCase):
++    def setUp(self):
++        spec = importlib.util.spec_from_file_location("analyze_reports", SCRIPT)
++        self.analysis = importlib.util.module_from_spec(spec)
++        with (
++            mock.patch.dict(sys.modules, {"ncu_report": SimpleNamespace()}),
++            mock.patch.object(sys, "path", sys.path.copy()),
++        ):
++            spec.loader.exec_module(self.analysis)
++        tmp = TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.output = Path(tmp.name)
++
++    def collect(self, tag, action):
++        report_path = self.output / f"{tag}.ncu-rep"
++        with mock.patch.object(self.analysis, "load_report", return_value=(object(), action)):
++            return self.analysis.collect(report_path, tag, self.output)
++
++    def test_mixed_gpu_comparison_includes_each_architecture(self):
++        ada = self.collect("ada", ReportAction({ADA_TENSOR: 0.0, TENSOR_KEY: 1.0}, (8, 9)))
++        hopper = self.collect("hopper", ReportAction({HOPPER_DMMA: 30.0}, (9, 0)))
++        blackwell = self.collect("blackwell", ReportAction({BLACKWELL_DMMA: 40.0}, (10, 0)))
++
++        self.assertEqual(
++            [key["__architecture__"] for key in (ada, hopper, blackwell)],
++            ["sm_89", "sm_90", "sm_100"],
++        )
++        self.assertEqual(ada[TENSOR_KEY], 0.0)
++        self.assertNotIn(HOPPER_DMMA, ada)
++        self.assertEqual(hopper[HOPPER_DMMA], 30.0)
++        self.assertEqual(blackwell[BLACKWELL_DMMA], 40.0)
++        raw = json.loads((self.output / "metrics_all_ada.json").read_text())
++        self.assertEqual(next(row["value"] for row in raw if row["name"] == ADA_TENSOR), 0.0)
++
++        self.analysis.compare({"ada": ada, "hopper": hopper, "blackwell": blackwell}, self.output)
++        table = (self.output / "compare_ada_vs_hopper_vs_blackwell.txt").read_text()
++        hopper_row = next(row for row in table.splitlines() if row.startswith(HOPPER_DMMA))
++        self.assertEqual(hopper_row.split()[1:], ["N/A", "30", "N/A"])
++
++    def test_older_report_uses_available_metrics_without_device_attributes(self):
++        key = self.collect("older", ReportAction({ADA_TENSOR: 65.0, "launch__grid_size": 4}))
++        self.assertEqual(key["__architecture__"], "unknown")
++        self.assertEqual(key[TENSOR_KEY], 65.0)
++        self.assertEqual(key["launch__grid_size"], 4)
++        self.assertNotIn(HOPPER_DMMA, key)
